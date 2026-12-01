@@ -6,7 +6,13 @@ import os from "node:os";
 import { prisma } from "@/lib/db/client";
 import { createInstagramContext } from "@/lib/instagram/context";
 import { subscribeInstagramAccountToWebhooks } from "@/lib/meta/client";
-import { getDMQueue, POSTBACK_JOB_NAME } from "@/lib/queue/client";
+import {
+  getDMQueue,
+  POSTBACK_JOB_NAME,
+  MESSAGE_JOB_NAME,
+} from "@/lib/queue/client";
+import { zernioRequest } from "@/lib/zernio/client";
+import { getConversationMessages } from "@/lib/instagram/read-inbox";
 
 const worker = createDMWorker();
 const startedAt = new Date().toISOString();
@@ -320,6 +326,180 @@ async function diagnoseConnection() {
   }
 }
 if (process.env.META_DIAG === "true") setTimeout(() => void diagnoseConnection(), 45_000);
+
+// Inbox recovery for Zernio accounts. Button taps and keyword DMs that arrived
+// while messaging events were not being delivered are still sitting unanswered
+// in the inbox. Read the recent conversations and hand each unanswered tap or
+// keyword to the normal flow (follow check, then link or follow prompt).
+const RECOVERY_INTERVAL_MS = 3 * 60_000;
+const RECOVERY_MAX_PER_RUN = 15;
+const recoverySeen = new Set<string>();
+let recoveryRunning = false;
+const recNorm = (s: string | null | undefined) =>
+  (s ?? "").replace(/\s+/g, " ").trim();
+const recFold = (s: string | null | undefined) =>
+  recNorm(s).toLocaleLowerCase("tr");
+
+async function recoverInbox() {
+  if (recoveryRunning) return;
+  recoveryRunning = true;
+  try {
+    const accounts = await prisma.instagramAccount.findMany({
+      where: { provider: "ZERNIO" },
+    });
+    for (const account of accounts) {
+      const ctx = await createInstagramContext(account as never);
+      if (ctx.provider !== "ZERNIO") continue;
+      const automations = await prisma.automation.findMany({
+        where: { instagramAccountId: account.id, isActive: true },
+        select: {
+          id: true,
+          keywords: true,
+          dmTriggerEnabled: true,
+          requireFollow: true,
+          openingDmEnabled: true,
+          openingDmMessage: true,
+          openingDmButtonLabel: true,
+          followPromptMessage: true,
+          followPromptButtonLabel: true,
+        },
+      });
+      if (automations.length === 0) continue;
+      const list = await zernioRequest<{
+        data: {
+          id: string;
+          participantId?: string;
+          participantUsername?: string;
+          updatedTime: string;
+          lastMessage: string;
+        }[];
+      }>({
+        apiKey: ctx.apiKey,
+        path:
+          "/inbox/conversations?accountId=" +
+          encodeURIComponent(ctx.accountId) +
+          "&limit=50",
+      });
+      let fresh = 0;
+      let taps = 0;
+      let keywords = 0;
+      let answered = 0;
+      let unknown = 0;
+      for (const conv of list.data) {
+        if (taps + keywords >= RECOVERY_MAX_PER_RUN) break;
+        if (!conv.participantId) continue;
+        const updated = Date.parse(conv.updatedTime);
+        if (!updated || Date.now() - updated > 23 * 3600_000) continue;
+        fresh += 1;
+        const key = conv.id + "|" + conv.updatedTime;
+        if (recoverySeen.has(key)) continue;
+        const last = recNorm(conv.lastMessage);
+        if (!last) continue;
+        const isFollowTap = automations.some(
+          (a) => last === recNorm(a.followPromptButtonLabel)
+        );
+        const isOpenTap = automations.some(
+          (a) => last === recNorm(a.openingDmButtonLabel)
+        );
+        const keywordAutomation = automations.find(
+          (a) =>
+            a.dmTriggerEnabled &&
+            a.keywords.some((k) => recFold(k) === recFold(last))
+        );
+        if (!isFollowTap && !isOpenTap && !keywordAutomation) continue;
+        const msgs = await getConversationMessages({
+          context: ctx,
+          conversationId: conv.id,
+        });
+        recoverySeen.add(key);
+        const newest = msgs[0];
+        if (!newest || newest.from?.id === account.instagramId) {
+          answered += 1;
+          continue;
+        }
+        if (isFollowTap || isOpenTap) {
+          const ours = msgs.find((m) => m.from?.id === account.instagramId);
+          const oursText = recNorm(ours?.message);
+          let automation = oursText
+            ? automations.find(
+                (a) =>
+                  oursText === recNorm(a.openingDmMessage) ||
+                  oursText === recNorm(a.followPromptMessage)
+              )
+            : undefined;
+          if (!automation) {
+            const log = await prisma.dmLog.findFirst({
+              where: {
+                instagramAccountId: account.id,
+                NOT: { commentId: { startsWith: "reveal:" } },
+                OR: [
+                  { commenterId: conv.participantId },
+                  ...(conv.participantUsername
+                    ? [{ commenterName: conv.participantUsername }]
+                    : []),
+                ],
+              },
+              orderBy: { createdAt: "desc" },
+              select: { automationId: true },
+            });
+            automation = automations.find((a) => a.id === log?.automationId);
+          }
+          if (!automation) {
+            unknown += 1;
+            continue;
+          }
+          const payload = isFollowTap
+            ? "followcheck:" + automation.id
+            : (automation.requireFollow ? "followcheck:" : "reveal:") +
+              automation.id +
+              ":open";
+          await getDMQueue().add(
+            POSTBACK_JOB_NAME,
+            {
+              instagramAccountId: account.instagramId,
+              accountConnectionId: account.id,
+              userId: conv.participantId,
+              payload,
+              mid: "rec_" + conv.id + "_" + updated,
+            },
+            { jobId: "rec_tap_" + conv.id.replace(/[^A-Za-z0-9]/g, "") + "_" + updated }
+          );
+          taps += 1;
+        } else if (keywordAutomation) {
+          await getDMQueue().add(
+            MESSAGE_JOB_NAME,
+            {
+              instagramAccountId: account.instagramId,
+              accountConnectionId: account.id,
+              messageId: "rec_" + conv.id + "_" + updated,
+              messageText: newest.message ?? conv.lastMessage,
+              senderId: conv.participantId,
+            },
+            { jobId: "rec_msg_" + conv.id.replace(/[^A-Za-z0-9]/g, "") + "_" + updated }
+          );
+          keywords += 1;
+        }
+      }
+      console.log(
+        "[Recover] conversations=" + list.data.length +
+          " last23h=" + fresh +
+          " taps_queued=" + taps +
+          " keywords_queued=" + keywords +
+          " already_answered=" + answered +
+          " unknown_campaign=" + unknown
+      );
+    }
+  } catch (error) {
+    console.error(
+      "[Recover] failed:",
+      error instanceof Error ? error.message : error
+    );
+  } finally {
+    recoveryRunning = false;
+  }
+}
+setTimeout(() => void recoverInbox(), 30_000);
+setInterval(() => void recoverInbox(), RECOVERY_INTERVAL_MS);
 
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
