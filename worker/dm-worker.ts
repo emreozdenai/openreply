@@ -222,7 +222,19 @@ async function diagnoseConnection() {
       await get("me", "/me?fields=id,name");
       await get("permissions", "/me/permissions");
       await get("accounts", "/me/accounts?fields=id,name,instagram_business_account");
-      await get("igconv", "/" + ig + "/conversations?platform=instagram&limit=2");
+      await get("conv1", "/" + ig + "/conversations?platform=instagram&limit=1&fields=id,updated_time");
+      await get("conv3", "/" + ig + "/conversations?platform=instagram&limit=3&fields=id,updated_time,participants");
+      const recent = await prisma.dmLog.findFirst({
+        where: { instagramAccountId: account.id },
+        orderBy: { createdAt: "desc" },
+        select: { commenterId: true },
+      });
+      if (recent) {
+        await get(
+          "convuser",
+          "/" + ig + "/conversations?platform=instagram&user_id=" + recent.commenterId + "&fields=id,updated_time,messages.limit(3){message,from,created_time}"
+        );
+      }
       await get("subscribed", "/" + ig + "/subscribed_apps");
     }
   } catch (error) {
