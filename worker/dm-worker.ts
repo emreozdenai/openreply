@@ -335,8 +335,11 @@ if (process.env.META_DIAG === "true") setTimeout(() => void diagnoseConnection()
 // while messaging events were not being delivered are still sitting unanswered
 // in the inbox. Read the recent conversations and hand each unanswered tap or
 // keyword to the normal flow (follow check, then link or follow prompt).
-const RECOVERY_INTERVAL_MS = 3 * 60_000;
-const RECOVERY_MAX_PER_RUN = 15;
+// Kept small on purpose: Zernio allows 60 requests a minute and a 429 on a
+// comment send pauses every comment DM for 15 minutes.
+const RECOVERY_INTERVAL_MS = 2 * 60_000;
+const RECOVERY_MAX_PER_RUN = 8;
+const recSleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const recoverySeen = new Set<string>();
 let recoveryRunning = false;
 const recNorm = (s: string | null | undefined) =>
@@ -369,7 +372,7 @@ async function recoverInbox() {
         },
       });
       if (automations.length === 0) continue;
-      const list = await zernioRequest<{
+      type RecList = {
         data: {
           id: string;
           participantId?: string;
@@ -377,13 +380,20 @@ async function recoverInbox() {
           updatedTime: string;
           lastMessage: string;
         }[];
-      }>({
+      };
+      const listPath = (limit: number) =>
+        "/inbox/conversations?accountId=" +
+        encodeURIComponent(ctx.accountId) +
+        "&limit=" +
+        limit;
+      // The list has no cursor, so ask for a deeper page and fall back to the
+      // size the inbox page uses if the larger one is refused.
+      const list = await zernioRequest<RecList>({
         apiKey: ctx.apiKey,
-        path:
-          "/inbox/conversations?accountId=" +
-          encodeURIComponent(ctx.accountId) +
-          "&limit=50",
-      });
+        path: listPath(100),
+      }).catch(() =>
+        zernioRequest<RecList>({ apiKey: ctx.apiKey, path: listPath(50) })
+      );
       let fresh = 0;
       let taps = 0;
       let keywords = 0;
@@ -411,6 +421,7 @@ async function recoverInbox() {
             a.keywords.some((k) => recFold(k) === recFold(last))
         );
         if (!isFollowTap && !isOpenTap && !keywordAutomation) continue;
+        await recSleep(1200);
         const msgs = await getConversationMessages({
           context: ctx,
           conversationId: conv.id,
