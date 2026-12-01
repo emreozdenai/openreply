@@ -275,8 +275,12 @@ async function pollFollowGate() {
     gateRunning = false;
   }
 }
-setTimeout(() => void pollFollowGate(), 20_000);
-setInterval(() => void pollFollowGate(), GATE_POLL_INTERVAL_MS);
+// Disabled: Meta answers every follow-status read with (#200) until the app
+// holds Advanced Access to instagram_manage_messages. Re-enable after review.
+if (process.env.GATE_POLL_ENABLED === "true") {
+  setTimeout(() => void pollFollowGate(), 20_000);
+  setInterval(() => void pollFollowGate(), GATE_POLL_INTERVAL_MS);
+}
 
 // One-off probes: which inbox endpoints answer for this token.
 async function diagnoseConnection() {
@@ -315,7 +319,7 @@ async function diagnoseConnection() {
     console.log("[Diag] failed " + (error instanceof Error ? error.message : "unknown"));
   }
 }
-setTimeout(() => void diagnoseConnection(), 45_000);
+if (process.env.META_DIAG === "true") setTimeout(() => void diagnoseConnection(), 45_000);
 
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
