@@ -5,6 +5,46 @@ import { Prisma, type InstagramProvider } from '@/app/generated/prisma/client';
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
 type InstagramPayload = Parameters<typeof parseCommentEvents>[0];
+const TEXT_REPLY_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+
+export async function enqueueTextReplyChecks(
+  queue: ReturnType<typeof getDMQueue>,
+  instagramAccountId: string,
+  accountConnectionId: string | undefined,
+  userId: string,
+  extraDelayMs = 0,
+): Promise<number> {
+  const openingLogs = await prisma.dmLog.findMany({
+    where: {
+      commenterId: userId,
+      status: "SENT",
+      createdAt: { gte: new Date(Date.now() - TEXT_REPLY_LOOKBACK_MS) },
+      automation: {
+        isActive: true,
+        openingDmEnabled: true,
+        instagramAccount: { instagramId: instagramAccountId },
+      },
+    },
+    select: { automationId: true },
+  });
+  const ids = [...new Set(openingLogs.map((l: { automationId: string }) => l.automationId))];
+  let queued = 0;
+  for (const automationId of ids) {
+    const reveal = await prisma.dmLog.findUnique({
+      where: { automationId_commentId: { automationId, commentId: `reveal:${userId}` } },
+      select: { status: true },
+    });
+    if (reveal?.status === "SENT") continue;
+    const bucket = Math.floor(Date.now() / (10 * 60 * 1000));
+    await queue.add(
+      POSTBACK_JOB_NAME,
+      { instagramAccountId, accountConnectionId, userId, payload: `followcheck:${automationId}` },
+      { delay: 20 * 1000 + extraDelayMs, jobId: `textreply_${instagramAccountId}_${userId}_${automationId}_${bucket}` }
+    );
+    queued++;
+  }
+  return queued;
+}
 
 export async function processInstagramWebhook({ payload: incoming, provider, workspaceId }: {
   payload: InstagramPayload; provider: InstagramProvider; workspaceId?: string;
@@ -126,6 +166,11 @@ export async function processInstagramWebhook({ payload: incoming, provider, wor
           data: { workspaceId: account.workspaceId },
         });
       }
+
+      // emreozden.ai: a typed reply ("tamam", "takip ettim"...) to an opening
+      // DM counts as a button tap. Run the follow check: followers get the
+      // link, non-followers get the follow prompt again.
+      await enqueueTextReplyChecks(queue, event.instagramAccountId, accountMap.get(event.instagramAccountId)?.id, event.senderId);
     }
 
     // If a user reads the opening DM and never taps the button, deliver the
