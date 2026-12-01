@@ -382,20 +382,27 @@ async function recoverInbox() {
           updatedTime: string;
           lastMessage: string;
         }[];
+        pagination?: { hasMore?: boolean; nextCursor?: string };
       };
-      const listPath = (limit: number) =>
-        "/inbox/conversations?accountId=" +
-        encodeURIComponent(ctx.accountId) +
-        "&limit=" +
-        limit;
-      // The list has no cursor, so ask for a deeper page and fall back to the
-      // size the inbox page uses if the larger one is refused.
-      const list = await zernioRequest<RecList>({
-        apiKey: ctx.apiKey,
-        path: listPath(100),
-      }).catch(() =>
-        zernioRequest<RecList>({ apiKey: ctx.apiKey, path: listPath(50) })
-      );
+      // Page through the inbox (newest first) until conversations are older
+      // than the 23 h reply window; a busy inbox pushes waiting taps past page 1.
+      const list: RecList = { data: [] };
+      let cursor = "";
+      for (let page = 0; page < 8; page++) {
+        const path =
+          "/inbox/conversations?accountId=" +
+          encodeURIComponent(ctx.accountId) +
+          "&sortOrder=desc&limit=100" +
+          (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+        const res = await zernioRequest<RecList>({ apiKey: ctx.apiKey, path });
+        list.data.push(...(res.data ?? []));
+        const lastItem = res.data?.[res.data.length - 1];
+        const lastAt = lastItem ? Date.parse(lastItem.updatedTime) : 0;
+        if (!res.pagination?.hasMore || !res.pagination.nextCursor) break;
+        if (lastAt && Date.now() - lastAt > 23 * 3600_000) break;
+        cursor = res.pagination.nextCursor;
+        await recSleep(1200);
+      }
       let fresh = 0;
       let taps = 0;
       let keywords = 0;
