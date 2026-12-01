@@ -43,10 +43,10 @@ import { matchKeywords } from "@/lib/utils/keyword-matcher";
 
 // Only consider comments from the last few days — older ones are outside
 // Instagram's private-reply window anyway, so a DM to them would just fail.
-const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
+const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 168);
 // Hard cap on how many new comments a single campaign can enqueue per sweep, so
 // a viral post drains gradually instead of bursting into the comment API.
-const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
+const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 10);
 // For "any post" campaigns, how many recent posts to scan.
 const RECENT_MEDIA_LIMIT = 10;
 
@@ -222,13 +222,13 @@ async function sweepCampaign({
       if (!matched) return false;
       stat.matched += 1;
 
+      // emreozden.ai: a reply typed by hand by the owner does NOT count as
+      // handled — the commenter still needs the DM. Only the DmLog check below
+      // (a DM this tool already sent) decides whether a comment is done.
       const ownerReplied = (c.replies?.data ?? []).some(
         (r) => r.from?.id === account.instagramId
       );
-      if (ownerReplied) {
-        stat.alreadyReplied += 1;
-        return false;
-      }
+      if (ownerReplied) stat.alreadyReplied += 1;
       return true;
     });
     if (needsAction.length === 0) continue;
