@@ -20,12 +20,15 @@ export const POST = withZernioManagement(async ({ workspaceId }, request) => {
     // Rows imported before the stored id changed are not found by the new
     // instagramId, so also match this workspace's row for the same Zernio account.
     const existing = await tx.instagramAccount.findUnique({ where: { instagramId: remote.instagramId } })
-      ?? await tx.instagramAccount.findFirst({ where: { workspaceId, provider: 'ZERNIO', zernioAccountId: remote.id } });
-    if (existing && (existing.workspaceId !== workspaceId || existing.provider !== 'ZERNIO')) throw new ConnectionError('This Instagram account is already connected. Existing connections are not migrated automatically.', 409);
+      ?? await tx.instagramAccount.findFirst({ where: { workspaceId, provider: 'ZERNIO', zernioAccountId: remote.id } })
+      // emreozden.ai: this workspace's own direct-Meta row moves to Zernio in place,
+      // keeping its campaigns and DM history (a disconnect would cascade-delete them).
+      ?? await tx.instagramAccount.findFirst({ where: { workspaceId, provider: 'META', username: remote.username } });
+    if (existing && existing.workspaceId !== workspaceId) throw new ConnectionError('This Instagram account is already connected. Existing connections are not migrated automatically.', 409);
     const data = { instagramId: remote.instagramId, username: remote.username, name: remote.name, zernioAccountId: remote.id, webhookSubscribed: true };
     if (existing) {
       const updated = await tx.instagramAccount.updateMany({
-        where: { id: existing.id, workspaceId, provider: 'ZERNIO' }, data,
+        where: { id: existing.id, workspaceId }, data: { ...data, provider: 'ZERNIO', accessToken: '', tokenExpiresAt: null },
       });
       if (!updated.count) throw new ConnectionError('This account connection changed. Refresh and try again.', 409);
     } else {
