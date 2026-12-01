@@ -21,7 +21,7 @@ async function run(dry: boolean) {
   });
   const senders = new Map<string, string>();
   for (const e of events) {
-    for (const m of parseMessageEvents(e.payload as Parameters<typeof parseMessageEvents>[0])) {
+    for (const m of parseMessageEvents(e.payload as unknown as Parameters<typeof parseMessageEvents>[0])) {
       if (accMap.has(m.instagramAccountId)) senders.set(m.senderId, m.instagramAccountId);
     }
   }
