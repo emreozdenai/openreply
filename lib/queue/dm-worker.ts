@@ -1285,6 +1285,31 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     return;
   }
 
+  // emreozden.ai: repeat taps within 10 minutes after a delivered link get
+  // nothing more, so one person never receives the same guide several times.
+  {
+    const recent = await prisma.dmLog.findUnique({
+      where: {
+        automationId_commentId: {
+          automationId: automation.id,
+          commentId: dedupeId,
+        },
+      },
+      select: { status: true, dmSentAt: true },
+    });
+    if (
+      recent?.status === "SENT" &&
+      recent.dmSentAt &&
+      Date.now() - recent.dmSentAt.getTime() < 10 * 60_000
+    ) {
+      await releaseWorkspaceDMReservation(
+        automation.workspaceId,
+        usage.periodStart,
+      );
+      return;
+    }
+  }
+
   try {
     const delivered = await sendPostbackOnce({
       operationId,
