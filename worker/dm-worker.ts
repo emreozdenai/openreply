@@ -15,8 +15,10 @@ import { zernioRequest } from "@/lib/zernio/client";
 import { getConversationMessages } from "@/lib/instagram/read-inbox";
 
 // emreozden.ai: comment DMs were paced at one a minute, which fell behind a
-// viral reel. 240 an hour stays well under the 750 an hour private-reply cap.
-process.env.COMMENT_DM_MAX_PER_HOUR = "240";
+// viral reel. Kept at 80 an hour: upstream saw Instagram refuse every new
+// conversation for hours at about 134 an hour, and at about 85 an hour when
+// sustained, so this stays under both.
+process.env.COMMENT_DM_MAX_PER_HOUR = "80";
 
 const worker = createDMWorker();
 const startedAt = new Date().toISOString();
