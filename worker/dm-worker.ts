@@ -5,7 +5,11 @@ import { attachPendingNextReels } from "@/lib/automation/attach-next-reel";
 import os from "node:os";
 import { prisma } from "@/lib/db/client";
 import { createInstagramContext } from "@/lib/instagram/context";
-import { subscribeInstagramAccountToWebhooks } from "@/lib/meta/client";
+import {
+  subscribeInstagramAccountToWebhooks,
+  getRecentConversationsLite,
+} from "@/lib/meta/client";
+import { getDMQueue, POSTBACK_JOB_NAME } from "@/lib/queue/client";
 
 const worker = createDMWorker();
 const startedAt = new Date().toISOString();
@@ -70,6 +74,124 @@ async function resubscribeAccounts() {
   }
 }
 setTimeout(() => void resubscribeAccounts(), 5_000);
+
+// Button-tap polling. Meta does not push messaging webhooks for this app, so
+// taps on the opening DM's button never arrive. Read the most recent
+// conversations instead and hand each fresh tap to the normal postback flow
+// (follow check, then link or follow prompt).
+const TAP_POLL_INTERVAL_MS = 2 * 60_000;
+const TAP_MAX_PER_POLL = 6;
+const normText = (s: string | null | undefined) =>
+  (s ?? "").replace(/\s+/g, " ").trim();
+
+async function pollButtonTaps() {
+  try {
+    const accounts = await prisma.instagramAccount.findMany({
+      where: { provider: "META" },
+    });
+    for (const account of accounts) {
+      const ctx = await createInstagramContext(account as never);
+      if (ctx.provider !== "META") continue;
+      const automations = await prisma.automation.findMany({
+        where: {
+          instagramAccountId: account.id,
+          isActive: true,
+          openingDmEnabled: true,
+        },
+        select: {
+          id: true,
+          requireFollow: true,
+          openingDmMessage: true,
+          openingDmButtonLabel: true,
+          followPromptMessage: true,
+          followPromptButtonLabel: true,
+        },
+      });
+      if (automations.length === 0) continue;
+      const conversations = await getRecentConversationsLite(
+        { accessToken: ctx.accessToken, unifiedLogin: ctx.unifiedLogin },
+        account.instagramId,
+        20
+      );
+      let fromUser = 0;
+      let queued = 0;
+      for (const conv of conversations) {
+        if (queued >= TAP_MAX_PER_POLL) break;
+        const msgs = conv.messages?.data ?? [];
+        const last = msgs[0];
+        const senderId = last?.from?.id;
+        if (!last || !senderId || senderId === account.instagramId) continue;
+        fromUser += 1;
+        const created = last.created_time ? Date.parse(last.created_time) : 0;
+        if (!created || Date.now() - created > 23 * 3600_000) continue;
+        const tapText = normText(last.message);
+        if (!tapText) continue;
+        const isFollowTap = automations.some(
+          (a) => tapText === normText(a.followPromptButtonLabel)
+        );
+        const isOpenTap = automations.some(
+          (a) => tapText === normText(a.openingDmButtonLabel)
+        );
+        if (!isFollowTap && !isOpenTap) continue;
+        const ours = msgs
+          .slice(1)
+          .find((m) => m.from?.id === account.instagramId);
+        const oursText = normText(ours?.message);
+        let automation = oursText
+          ? automations.find(
+              (a) =>
+                oursText === normText(a.openingDmMessage) ||
+                oursText === normText(a.followPromptMessage)
+            )
+          : undefined;
+        if (!automation) {
+          const username = (conv.participants?.data ?? []).find(
+            (p) => p.id !== account.instagramId
+          )?.username;
+          const log = await prisma.dmLog.findFirst({
+            where: {
+              instagramAccountId: account.id,
+              automationId: { in: automations.map((a) => a.id) },
+              OR: [
+                { commenterId: senderId },
+                ...(username ? [{ commenterName: username }] : []),
+              ],
+            },
+            orderBy: { createdAt: "desc" },
+            select: { automationId: true },
+          });
+          automation = automations.find((a) => a.id === log?.automationId);
+        }
+        if (!automation) continue;
+        const payload = isFollowTap
+          ? `followcheck:${automation.id}`
+          : `${automation.requireFollow ? "followcheck" : "reveal"}:${automation.id}:open`;
+        await getDMQueue().add(
+          POSTBACK_JOB_NAME,
+          {
+            instagramAccountId: account.instagramId,
+            accountConnectionId: account.id,
+            userId: senderId,
+            payload,
+            mid: `poll_${senderId}_${created}`,
+          },
+          { jobId: `tap_${senderId}_${created}` }
+        );
+        queued += 1;
+      }
+      console.log(
+        `[DM Worker] Tap poll: ${conversations.length} conversations, ${fromUser} awaiting reply, ${queued} taps queued`
+      );
+    }
+  } catch (error) {
+    console.error(
+      "[DM Worker] Tap poll failed:",
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+setTimeout(() => void pollButtonTaps(), 20_000);
+setInterval(() => void pollButtonTaps(), TAP_POLL_INTERVAL_MS);
 
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
