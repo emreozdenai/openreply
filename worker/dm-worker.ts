@@ -193,6 +193,44 @@ async function pollButtonTaps() {
 setTimeout(() => void pollButtonTaps(), 20_000);
 setInterval(() => void pollButtonTaps(), TAP_POLL_INTERVAL_MS);
 
+// One-off connection diagnostics: what the stored token can actually see.
+async function diagnoseConnection() {
+  try {
+    const accounts = await prisma.instagramAccount.findMany({
+      where: { provider: "META" },
+    });
+    for (const account of accounts) {
+      const ctx = await createInstagramContext(account as never);
+      if (ctx.provider !== "META") continue;
+      const base = ctx.unifiedLogin
+        ? "https://graph.facebook.com/v25.0"
+        : "https://graph.instagram.com/v25.0";
+      const ig = account.instagramId;
+      const get = async (label: string, path: string) => {
+        try {
+          const r = await fetch(base + path, {
+            headers: { Authorization: "Bearer " + ctx.accessToken },
+            signal: AbortSignal.timeout(20_000),
+          });
+          const t = await r.text();
+          console.log("[Diag] " + label + " " + r.status + " " + t.slice(0, 700));
+        } catch (error) {
+          console.log("[Diag] " + label + " ERR " + (error instanceof Error ? error.message : "unknown"));
+        }
+      };
+      console.log("[Diag] unified=" + String(ctx.unifiedLogin) + " ig=" + ig);
+      await get("me", "/me?fields=id,name");
+      await get("permissions", "/me/permissions");
+      await get("accounts", "/me/accounts?fields=id,name,instagram_business_account");
+      await get("igconv", "/" + ig + "/conversations?platform=instagram&limit=2");
+      await get("subscribed", "/" + ig + "/subscribed_apps");
+    }
+  } catch (error) {
+    console.log("[Diag] failed " + (error instanceof Error ? error.message : "unknown"));
+  }
+}
+setTimeout(() => void diagnoseConnection(), 12_000);
+
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
 const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
