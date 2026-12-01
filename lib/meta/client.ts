@@ -1003,3 +1003,28 @@ export async function debugToken(inputToken: string, accessToken: string) {
   const response = await fetch(url.toString());
   return handleResponse(response);
 }
+
+
+// Lightweight read of the most recent conversations with their last few
+// messages. Used by the worker to notice button taps when Meta does not push
+// messaging webhooks for this app.
+export async function getRecentConversationsLite(
+  auth: MetaAuth,
+  igUserId: string,
+  limit = 20
+): Promise<InstagramConversation[]> {
+  const url = new URL(`${instagramGraphBase(auth)}/${igUserId}/conversations`);
+  url.searchParams.set("platform", "instagram");
+  url.searchParams.set(
+    "fields",
+    "participants,updated_time,messages.limit(4){message,from,created_time}"
+  );
+  url.searchParams.set("limit", String(limit));
+  const page = await handleResponse<{ data?: InstagramConversation[] }>(
+    await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${tokenOf(auth)}` },
+      signal: AbortSignal.timeout(30_000),
+    })
+  );
+  return page.data ?? [];
+}
