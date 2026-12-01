@@ -3,6 +3,9 @@ import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import { attachPendingNextReels } from "@/lib/automation/attach-next-reel";
 import os from "node:os";
+import { prisma } from "@/lib/db/client";
+import { createInstagramContext } from "@/lib/instagram/context";
+import { subscribeInstagramAccountToWebhooks } from "@/lib/meta/client";
 
 const worker = createDMWorker();
 const startedAt = new Date().toISOString();
@@ -43,6 +46,30 @@ async function poll() {
     console.error("[DM Worker] Comment reconciliation failed:", message);
   }
 }
+
+// Re-subscribe connected accounts on boot so newly added webhook fields
+// (e.g. messaging_postbacks for button taps) take effect without reconnecting.
+async function resubscribeAccounts() {
+  try {
+    const accounts = await prisma.instagramAccount.findMany({ where: { provider: "META" } });
+    for (const account of accounts) {
+      try {
+        const ctx = await createInstagramContext(account as never);
+        if (ctx.provider !== "META") continue;
+        const result = await subscribeInstagramAccountToWebhooks(account.instagramId, {
+          accessToken: ctx.accessToken,
+          unifiedLogin: ctx.unifiedLogin,
+        });
+        console.log("[DM Worker] Webhook fields resubscribed:", account.instagramId, result);
+      } catch (error) {
+        console.error("[DM Worker] Resubscribe failed:", account.instagramId, error instanceof Error ? error.message : error);
+      }
+    }
+  } catch (error) {
+    console.error("[DM Worker] Resubscribe skipped:", error instanceof Error ? error.message : error);
+  }
+}
+setTimeout(() => void resubscribeAccounts(), 5_000);
 
 // Kick off one sweep shortly after boot, then on a fixed interval.
 setTimeout(() => void poll(), 10_000);
