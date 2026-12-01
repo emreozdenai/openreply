@@ -228,7 +228,11 @@ async function sweepCampaign({
       const ownerReplied = (c.replies?.data ?? []).some(
         (r) => r.from?.id === account.instagramId
       );
-      if (ownerReplied) stat.alreadyReplied += 1;
+      if (ownerReplied) {
+        // Already answered by hand or by an earlier tool: never DM again.
+        stat.alreadyReplied += 1;
+        return false;
+      }
       return true;
     });
     if (needsAction.length === 0) continue;
